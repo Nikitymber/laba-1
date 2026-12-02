@@ -1,0 +1,37 @@
+import re
+import pandas as pd
+
+rep_dt = pd.to_datetime(report_date, format="%d.%m.%Y")
+result_file = f"Result_свод_{rep_dt:%m.%Y}.xlsx"
+
+# Поддерживаем латинское PY и кириллическое РУ
+sheet_pattern = re.compile(r"(?:PY|РУ)_ДП_(.+)_(RUB|USD|CNY|EUR)")
+
+result_columns = list(dict.fromkeys([*columns_to_keep, "Линия бизнеса", "Валюта"]))
+frames = [df_common.reindex(columns=result_columns, fill_value=0)]
+
+with pd.ExcelFile(result_file, engine="openpyxl") as excel:
+    for sheet_name in excel.sheet_names:
+        match = sheet_pattern.fullmatch(sheet_name)
+        if match is None:
+            raise ValueError(f"Проверьте название листа {sheet_name!r} в {result_file}")
+
+        business_line, currency = match.groups()
+
+        # Для прежних шаблонов определяем заголовок по «№» в B3 или B11.
+        # Для обычной таблицы используем первую строку.
+        ws = excel.book[sheet_name]
+        if ws["B3"].value == "№":
+            header = 2
+        elif ws["B11"].value == "№":
+            header = 10
+        else:
+            header = 0
+
+        df = excel.parse(sheet_name, header=header).dropna(how="all")
+        df["Линия бизнеса"] = business_line
+        df["Валюта"] = currency
+
+        frames.append(df.reindex(columns=result_columns, fill_value=0))
+
+df_common = pd.concat(frames, ignore_index=True)
