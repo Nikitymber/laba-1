@@ -1,0 +1,58 @@
+import pandas as pd
+
+# 1. Даты от конца следующего месяца до rep_dt + 100 лет
+report_day = pd.Timestamp(rep_dt).normalize()
+first_date = report_day + pd.DateOffset(months=1) + pd.offsets.MonthEnd(0)
+end_date = report_day + pd.DateOffset(years=100)
+
+dates = pd.date_range(
+    start=first_date,
+    end=end_date,
+    freq=pd.offsets.MonthEnd(),
+    name="Дата",
+)
+
+# 2. Порядок столбцов итоговой таблицы
+layout = [
+    ("Обязательства", "ИСЖ",         ["RUB", "USD", "EUR", "CNY"]),
+    ("Обязательства", "НСЖ без ДИД", ["RUB"]),
+    ("Премии",        "НСЖ без ДИД", ["RUB"]),
+    ("Обязательства", "НСЖ с ДИД",   ["RUB", "USD", "EUR"]),
+    ("Премии",        "НСЖ с ДИД",   ["RUB", "USD", "EUR"]),
+]
+
+columns = pd.MultiIndex.from_tuples(
+    [
+        (indicator, product, currency)
+        for indicator, product, currencies in layout
+        for currency in currencies
+    ],
+    names=["Показатель", "Портфель для ЭК", "Валюта"],
+)
+
+# 3. Подготовка данных
+data = df_commons[[
+    "Календарь",
+    "Портфель для ЭК",
+    "Валюта",
+    "Выплаты для ЭК",
+    "Страховые премии",
+]].copy()
+
+data["Календарь"] = pd.to_datetime(data["Календарь"], dayfirst=True).dt.normalize()
+data["Обязательства"] = pd.to_numeric(data["Выплаты для ЭК"])
+data["Премии"] = pd.to_numeric(data["Страховые премии"])
+
+# 4. Суммы по каждой дате, продукту и валюте
+totals = data.pivot_table(
+    index="Календарь",
+    columns=["Портфель для ЭК", "Валюта"],
+    values=["Обязательства", "Премии"],
+    aggfunc="sum",
+    observed=True,
+)
+
+# 5. Формируем полный календарь и заполняем отсутствующие суммы нулями
+df_ek = totals.reindex(index=dates, columns=columns).fillna(0)
+
+display(df_ek.head().style.format_index("{:%d.%m.%Y}", axis=0))
