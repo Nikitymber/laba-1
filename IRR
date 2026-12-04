@@ -1,0 +1,72 @@
+headers = df_ek.columns.to_frame(index=False).T
+body = df_ek.set_axis(range(df_ek.shape[1]), axis="columns")
+
+with pd.ExcelWriter("ЭК.xlsx", engine="xlsxwriter", datetime_format="dd.mm.yyyy") as writer:
+    # Заголовки в B1:M3, даты и суммы начинаются со строки 4
+    headers.to_excel(writer, sheet_name="ЭК", startcol=1, header=False, index=False)
+    body.to_excel(writer, sheet_name="ЭК", startrow=3, header=False, index=True)
+
+    ws = writer.sheets["ЭК"]
+    ws.set_column("A:A", 13)
+    ws.set_column("B:M", 18)
+
+
+
+
+
+import pandas as pd
+from IPython.display import HTML, display
+
+currencies = ["RUB", "USD", "EUR"]
+
+# Копируем восемь столбцов обязательств. Для ИСЖ это уже итоговые значения.
+df_ek_oblig = df_ek.xs(
+    "Обязательства", axis=1, level=0, drop_level=False
+).copy()
+
+# Премии НСЖ без ДИД по каждой дате и валюте
+premium_columns = pd.MultiIndex.from_product([
+    ["Премии"], ["НСЖ без ДИД"], currencies
+])
+
+premiums_no_did = totals.reindex(
+    index=df_ek.index,
+    columns=premium_columns,
+).fillna(0)
+premiums_no_did.columns = currencies
+
+# Сумма РИО только для портфеля «НСЖ с ДИД», по дате и валюте
+rio_data = df_common.loc[
+    df_common["Портфель для ЭК"].eq("НСЖ с ДИД"),
+    ["Календарь", "Валюта", "РИО"],
+].copy()
+
+rio_data["Календарь"] = pd.to_datetime(
+    rio_data["Календарь"], dayfirst=True
+).dt.normalize()
+rio_data["РИО"] = pd.to_numeric(rio_data["РИО"])
+
+rio = rio_data.pivot_table(
+    index="Календарь",
+    columns="Валюта",
+    values="РИО",
+    aggfunc="sum",
+    observed=True,
+).reindex(index=df_ek.index, columns=currencies).fillna(0)
+
+# НСЖ без ДИД, RUB
+key = ("Обязательства", "НСЖ без ДИД", "RUB")
+df_ek_oblig[key] = -(df_ek[key] + premiums_no_did["RUB"])
+
+# НСЖ с ДИД, отдельно по RUB, USD и EUR
+for currency in currencies:
+    key = ("Обязательства", "НСЖ с ДИД", currency)
+    df_ek_oblig[key] = df_ek[key] - premiums_no_did[currency] + rio[currency]
+
+# Вывод с повторением всех трёх заголовков в каждом столбце
+table = (
+    df_ek_oblig
+    .rename_axis(index=None, columns=[None, None, None])
+    .style.format_index("{:%d.%m.%Y}", axis=0)
+)
+display(HTML(table.to_html(sparse_columns=False)))
