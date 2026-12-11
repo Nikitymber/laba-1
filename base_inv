@@ -1,0 +1,155 @@
+import pandas as pd
+from pathlib import Path
+
+
+# 1. Формирование пути к файлам
+
+rep_dt = pd.to_datetime("31.10.2026", dayfirst=True)
+
+base_dir = Path(r"781-П резерв")
+folder = base_dir / f"{rep_dt:%m %Y}"
+
+sheet_name = 0
+header_row = 1
+
+
+# 2. Список файлов для чтения
+
+files_to_read = [
+    "Result_Base_Investment_36102.xlsx",
+    "Result_Base_Investment_36202.xlsx",
+    "Result_Base_Investment_42204.xlsx",
+]
+
+
+# 3. Колонки для расчета выплат
+
+payment_columns = [
+    "Комиссии",
+    "Выплаты по смерти",
+    "Выплаты по остальным рискам",
+    "Выплаты по расторжениям",
+    "Выплаты по дожитиям",
+    "Возвраты премии",
+]
+
+
+# 4. Колонки для расчета выплат РГСЖ
+
+rgszh_columns = [
+    "Расходы по инвестиционной деятельности (руб.)",
+    "Прямые расходы на заключение - аквизицию (руб.)",
+    "Прямые расходы на сопровождение отдельных договоров (руб.) для жизни / в валюте договора для нежизни",
+    "Прямые расходы на исполнение обязательств страховщика (дожития + ВС) (руб.)",
+    "Косвенные расходы на заключение в валюте договора",
+    "Косвенные расходы на исполнение обязательств страховщика (дожития + ВС) в валюте договора",
+]
+
+refund_column = "Возвраты неаквизиционной комиссии"
+
+
+# 5. Общий список колонок для чтения
+
+columns_to_read = [
+    "Календарный месяц",
+    *payment_columns,
+    *rgszh_columns,
+    refund_column,
+
+    # Дополнительные колонки
+    # "Валюта",
+    # "Линия бизнеса",
+    # "Страховые премии",
+]
+
+
+# 6. Очистка названий колонок
+
+def clean_header(value):
+    return " ".join(str(value).split())
+
+
+# 7. Функция чтения одного файла
+
+def read_investment(file_path):
+
+    file_path = Path(file_path)
+
+    df = pd.read_excel(
+        file_path,
+        sheet_name=sheet_name,
+        header=header_row - 1,
+        usecols=lambda col: clean_header(col) in columns_to_read,
+        decimal=","
+    )
+
+    df.columns = df.columns.map(clean_header)
+
+    # Проверка наличия колонок
+    missing = [
+        col for col in columns_to_read
+        if col not in df.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            f"В файле {file_path.name} отсутствуют колонки: {missing}"
+        )
+
+    # Устанавливаем порядок колонок
+    df = df.loc[:, columns_to_read].copy()
+
+    # Календарь
+    df["Календарь"] = (
+        pd.to_datetime(df["Календарный месяц"], dayfirst=True)
+        .dt.normalize()
+        + pd.offsets.MonthEnd(0)
+    )
+
+    # Приведение денежных значений к числовому формату
+    amount_columns = (
+        payment_columns
+        + rgszh_columns
+        + [refund_column]
+    )
+
+    amounts = (
+        df[amount_columns]
+        .apply(pd.to_numeric, errors="raise")
+        .fillna(0)
+    )
+
+    # Выплаты
+    df["Выплаты"] = (
+        amounts[payment_columns].sum(axis=1)
+    )
+
+    # Выплаты РГСЖ
+    df["Выплаты РГСЖ"] = (
+        amounts[rgszh_columns].sum(axis=1)
+        - amounts[refund_column]
+    )
+
+    return df
+
+
+# 8. Чтение файлов в отдельные DataFrame
+
+investment_frames = {
+    file_name: read_investment(folder / file_name)
+    for file_name in files_to_read
+}
+
+
+# 9. Присвоение отдельных переменных каждому DataFrame
+
+df_36102 = investment_frames[files_to_read[0]]
+df_36202 = investment_frames[files_to_read[1]]
+df_42204 = investment_frames[files_to_read[2]]
+
+
+# 10. Вывод результата
+
+display(df_36102.head())
+display(df_36202.head())
+display(df_42204.head())
