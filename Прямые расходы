@@ -1,0 +1,74 @@
+# 1. Подготовка данных
+
+expenses = df_common[[
+    "Календарь",
+    "Линия бизнеса",
+    "Валюта",
+    "Расходы, руб"
+]].copy()
+
+expenses["Календарь"] = pd.to_datetime(
+    expenses["Календарь"], dayfirst=True
+).dt.normalize()
+
+expenses["Линия бизнеса"] = (
+    expenses["Линия бизнеса"]
+    .astype("string")
+    .str.strip()
+    .str.replace(r"\.0$", "", regex=True)
+)
+
+expenses["Расходы, руб"] = pd.to_numeric(
+    expenses["Расходы, руб"]
+).fillna(0)
+
+
+# 2. Отбираем необходимые валюты и линии бизнеса
+
+expenses = expenses.loc[
+    expenses["Валюта"].isin(["EUR", "USD", "CNY"])
+    & expenses["Линия бизнеса"].isin(["36404", "36904_N", "36904_Y"])
+]
+
+
+# 3. Суммируем расходы по датам и линиям бизнеса
+
+df_direct_expenses = expenses.pivot_table(
+    index="Календарь",
+    columns="Линия бизнеса",
+    values="Расходы, руб",
+    aggfunc="sum",
+    observed=True
+)
+
+
+# 4. Формируем полный календарь и порядок колонок
+
+df_direct_expenses = df_direct_expenses.reindex(
+    index=df_ek.index,
+    columns=["36404", "36904_N", "36904_Y"]
+).fillna(0)
+
+
+# 5. Переименовываем колонки
+
+df_direct_expenses = df_direct_expenses.rename(
+    columns={"36904_N": "36904"}
+)
+
+df_direct_expenses.columns.name = None
+df_direct_expenses.index.name = "Дата"
+
+
+# 6. Рассчитываем итог
+
+df_direct_expenses["Итого"] = df_direct_expenses.sum(axis=1)
+
+
+# 7. Вывод результата
+
+display(
+    df_direct_expenses.head().style.format_index(
+        "{:%d.%m.%Y}", axis=0
+    )
+)
