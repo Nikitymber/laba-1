@@ -1,0 +1,148 @@
+# 1. Подготовка данных
+
+dates = df_ek.index
+
+currencies_rsz = ["RUB", "USD", "EUR", "CNY"]
+rzu_currencies = ["RUB", "USD", "EUR"]
+
+rsz = df_common[[
+    "Календарь",
+    "Валюта",
+    "Портфель для ЭК",
+    "Выплаты для ЭК",
+    "Расходы+РИО",
+    "Страховые премии"
+]].copy()
+
+rsz["Календарь"] = pd.to_datetime(
+    rsz["Календарь"], dayfirst=True
+).dt.normalize()
+
+rsz["Валюта"] = (
+    rsz["Валюта"].astype("string").str.strip().str.upper()
+)
+
+rsz["Портфель для ЭК"] = (
+    rsz["Портфель для ЭК"].astype("string").str.strip()
+)
+
+
+# 2. Формируем условия для расчета
+
+mask_rsz = rsz["Портфель для ЭК"].isin([
+    "РСЖ",
+    "Остальное"
+])
+
+mask_nonzero = ~rsz["Портфель для ЭК"].isin([
+    "0",
+    "0.0"
+])
+
+
+# 3. Расчет обязательств РСЖ по листу Свод
+
+rsz["Обязательства"] = (
+    pd.to_numeric(rsz["Выплаты для ЭК"])
+    .where(mask_rsz, 0)
+    .fillna(0)
+    +
+    pd.to_numeric(rsz["Расходы+РИО"])
+    .where(mask_nonzero, 0)
+    .fillna(0)
+)
+
+
+# 4. Расчет премий РСЖ по листу Свод
+
+rsz["Премии"] = (
+    pd.to_numeric(rsz["Страховые премии"])
+    .where(mask_rsz, 0)
+    .fillna(0)
+)
+
+
+# 5. Группировка обязательств и премий по дате и валюте
+
+rsz_totals = (
+    rsz.groupby(
+        ["Календарь", "Валюта"],
+        observed=True
+    )[["Обязательства", "Премии"]]
+    .sum()
+    .unstack("Валюта")
+)
+
+rsz_totals = rsz_totals.reindex(
+    index=dates,
+    columns=pd.MultiIndex.from_product([
+        ["Обязательства", "Премии"],
+        currencies_rsz
+    ])
+).fillna(0)
+
+rsz_oblig = rsz_totals["Обязательства"].copy()
+rsz_premiums = rsz_totals["Премии"].copy()
+
+
+# 6. Добавляем РЗУ_итог для RUB, USD, EUR
+
+rzu = (
+    df_dpu_life_net.groupby("Дата")[rzu_currencies]
+    .sum()
+    .reindex(dates, fill_value=0)
+)
+
+rsz_oblig[rzu_currencies] += rzu
+
+
+# 7. Добавляем прямые расходы для RUB
+
+direct_expenses = (
+    df_direct_expenses.groupby("Дата")["Итого"]
+    .sum()
+    .reindex(dates, fill_value=0)
+)
+
+rsz_oblig["RUB"] += direct_expenses
+
+
+# 8. Добавляем выплаты РГСЖ для RUB
+# 36904_КС       — df_829
+# 36404_Прокупон — df_36404
+# 36904_ноты     — df_36904
+
+for df in [df_829, df_36404, df_36904]:
+
+    rsz_oblig["RUB"] += (
+        df.groupby("Календарь")["Выплаты РГСЖ"]
+        .sum()
+        .reindex(dates, fill_value=0)
+    )
+
+
+# 9. Добавляем обязательства РСЖ в df_ek
+
+for currency in currencies_rsz:
+
+    df_ek[("Обязательства", "РСЖ", currency)] = (
+        rsz_oblig[currency]
+    )
+
+
+# 10. Добавляем премии РСЖ в df_ek
+
+for currency in rzu_currencies:
+
+    df_ek[("Премии", "РСЖ", currency)] = (
+        rsz_premiums[currency]
+    )
+
+
+# 11. Вывод результата
+
+display(
+    df_ek.head().style.format_index(
+        "{:%d.%m.%Y}", axis=0
+    )
+)
