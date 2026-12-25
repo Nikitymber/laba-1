@@ -1,41 +1,39 @@
-"""Парсер Daily Treasury Par Yield Curve Rates через корпоративный прокси Windows.
+"""Годовые Daily Treasury Par Yield Curve Rates через прокси Windows.
 
-Установка:
-    python -m pip install pandas lxml
+Запуск из PowerShell
+    python treasury.py --year 2026 --output treasury_2026.csv
 
-Запуск:
-    python treasury_parser.py --year 2026 --output treasury_2026.csv
-
-Использование в Python:
-    from treasury_parser import parse_treasury
+Из curves.py или Jupyter
+    from treasury import parse_treasury
     df = parse_treasury(2026)
 
-Индекс результата — Date (DatetimeIndex), столбцы — сроки погашения.
-Ставки сохраняются в процентах: 4.19 означает 4.19%, а не 0.0419.
-Пропущенные ставки сохраняются как NaN.
-Загрузка использует powershell.exe и учётные данные текущего пользователя
-Windows для аутентификации на прокси. HTML передаётся через Base64 без файлов.
+Нужен pandas. Индекс Date содержит даты ставок, значения даны в процентах.
+Источники — годовые CSV и XML Treasury. Файлы при импорте не создаются.
 """
-
 import argparse
 import base64
 import binascii
+import csv
 import os
-import re
 import subprocess
 import urllib.request
 from io import StringIO
 from pathlib import Path
 from urllib.parse import urlencode
+from xml.etree import ElementTree as ET
 
 import pandas as pd
 
-
-BASE_URL = (
-    "https://home.treasury.gov/resource-center/"
-    "data-chart-center/interest-rates/TextView"
-)
-
+BASE_URL = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates"
+SERIES = "daily_treasury_yield_curve"
+# Имена столбцов в книге сохраняются, включая 1.5 Mo.
+TENORS = {
+    "1 Mo": "BC_1MONTH", "1.5 Mo": "BC_1_5MONTH", "2 Mo": "BC_2MONTH",
+    "3 Mo": "BC_3MONTH", "4 Mo": "BC_4MONTH", "6 Mo": "BC_6MONTH",
+    "1 Yr": "BC_1YEAR", "2 Yr": "BC_2YEAR", "3 Yr": "BC_3YEAR",
+    "5 Yr": "BC_5YEAR", "7 Yr": "BC_7YEAR", "10 Yr": "BC_10YEAR",
+    "20 Yr": "BC_20YEAR", "30 Yr": "BC_30YEAR",
+}
 
 PS_SCRIPT = r"""
 $ErrorActionPreference = "Stop";
@@ -53,7 +51,7 @@ $proxy.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials;
 $client = [System.Net.WebClient]::new();
 $client.Proxy = $proxy;
 $client.Headers["User-Agent"] = "Mozilla/5.0";
-$client.Headers["Accept"] = "text/html";
+$client.Headers["Accept"] = "text/csv, application/atom+xml, application/xml, */*";
 
 try {
     $bytes = $client.DownloadData($env:TREASURY_URL);
@@ -69,20 +67,8 @@ finally {
 """
 
 
-def download_treasury_html(
-    url: str,
-    proxy_url: str = None,
-    timeout: float = 90,
-) -> str:
-    """Загрузить HTML через системный HTTPS-прокси и Windows PowerShell."""
-    if timeout <= 0:
-        raise ValueError("timeout должен быть больше нуля.")
-
-    if proxy_url is None:
-        proxy_url = urllib.request.getproxies().get("https")
-    if not proxy_url:
-        raise RuntimeError("Корпоративный HTTPS-прокси не найден.")
-
+def _download(url: str, proxy_url: str, timeout: float) -> str:
+    """Загрузить данные через системный HTTPS-прокси и Windows PowerShell."""
     env = os.environ.copy()
     env["TREASURY_PROXY"] = proxy_url
     env["TREASURY_URL"] = url
@@ -122,72 +108,110 @@ def download_treasury_html(
         raise ValueError("PowerShell вернул некорректный Base64.") from exc
 
     if not raw:
-        raise ValueError("Treasury вернула пустой HTML.")
+        raise ValueError("Treasury вернула пустой ответ.")
 
     return raw.decode("utf-8-sig")
 
 
-def _parse_html(html: str, year: int) -> pd.DataFrame:
-    """Выделить кривую доходности из HTML и проверить результат."""
-    try:
-        tables = pd.read_html(
-            StringIO(html), match="Date", flavor="lxml",
-            na_values=["N/A", "n/a", "—", "-"],
-        )
-    except ValueError as exc:
-        raise ValueError("Таблица ставок не найдена: проверьте год и ответ сайта.") from exc
+def _parse_csv(text):
+    rows = csv.reader(StringIO(text), strict=True)
+    header = next(rows, [])
+    names = [" ".join(s.split()) for s in header]
+    names = ["1.5 Mo" if s == "1.5 Month" else s for s in names]
+    if "Date" not in names or len(set(names)) != len(names):
+        raise ValueError("Нет колонки Date или повторяются заголовки CSV.")
+    records = []
+    for row in rows:
+        if not row:
+            continue
+        if len(row) != len(names):
+            raise ValueError(f"Неполная строка CSV № {rows.line_num}.")
+        records.append(row)
+    return pd.DataFrame(records, columns=names)
 
-    for table in tables:
-        table.columns = [str(column).strip() for column in table.columns]
-        # Регистр существенен: скрытые 20 YR / 30 YR относятся к другому набору.
-        maturities = [
-            column for column in table.columns
-            if re.fullmatch(r"\d+(?:\.\d+)? (?:Mo|Yr)", column)
-        ]
-        if "Date" in table.columns and maturities:
-            df = table[["Date", *maturities]].copy()
-            break
-    else:
-        raise ValueError("Столбцы кривой доходности не найдены в HTML.")
 
-    df["Date"] = pd.to_datetime(df["Date"], format="%m/%d/%Y", errors="raise")
-    df = df.set_index("Date").sort_index()
-    df = df.apply(pd.to_numeric, errors="raise").astype(float)
+def _parse_xml(text):
+    if "<!DOCTYPE" in text.upper():
+        raise ValueError("Получен неожиданный документ с DOCTYPE.")
+    root = ET.fromstring(text)
+    ns = {
+        "a": "http://www.w3.org/2005/Atom",
+        "m": "http://schemas.microsoft.com/ado/2007/08/dataservices/metadata",
+        "d": "http://schemas.microsoft.com/ado/2007/08/dataservices",
+    }
+    if root.findtext("a:title", namespaces=ns) != "DailyTreasuryYieldCurveRateData":
+        raise ValueError("XML не содержит Daily Treasury Par Yield Curve Rates.")
+    if root.find("a:link[@rel='next']", ns) is not None:
+        raise ValueError("Treasury вернул неполную годовую выгрузку XML.")
+    records = []
+    for entry in root.findall("a:entry", ns):
+        props = entry.find("a:content/m:properties", ns)
+        if props is None:
+            raise ValueError("Пропущен блок данных в XML.")
+        date = props.findtext("d:NEW_DATE", default="", namespaces=ns)
+        row = {"Date": date.split("T")[0]}
+        for label, key in TENORS.items():
+            field = props.find("d:" + key, ns)
+            if field is not None:
+                row[label] = field.text
+        records.append(row)
+    return pd.DataFrame(records)
 
+
+def _validate(df, year, date_format):
     if df.empty:
-        raise ValueError(f"Нет опубликованных данных за {year} год.")
-    if not (df.index.year == year).all():
-        raise ValueError(f"Сайт вернул даты за другой год вместо {year}.")
-    if df.index.has_duplicates:
-        raise ValueError("В таблице обнаружены повторяющиеся даты.")
-    if df.isna().all(axis=1).any():
-        raise ValueError("В таблице есть даты без единой ставки: проверьте ответ сайта.")
+        raise ValueError(f"Нет данных за {year} год.")
+    first_year = {"1.5 Mo": 2025, "4 Mo": 2022, "2 Mo": 2018, "1 Mo": 2001}
+    required = [name for name in TENORS if year >= first_year.get(name, 0)]
+    missing = [name for name in required if name not in df]
+    if missing:
+        raise ValueError(f"Отсутствуют сроки {missing}.")
+    dates = pd.to_datetime(df["Date"], format=date_format, errors="raise")
+    if dates.isna().any() or not dates.dt.year.eq(year).all():
+        raise ValueError(f"Пустые даты или данные за другой год вместо {year}.")
+    if dates.duplicated().any():
+        raise ValueError("Обнаружены повторяющиеся даты Treasury.")
+    data = df[[name for name in TENORS if name in df]].copy()
+    data.index = pd.DatetimeIndex(dates, name="Date")
+    for name in data:
+        values = data[name].astype("string").str.strip()
+        values = values.mask(values.isin(["", "N/A", "n/a", "—", "-"]))
+        data[name] = pd.to_numeric(values, errors="raise").astype(float)
+    if data.isna().all(axis=1).any() or data.isin([float("inf"), -float("inf")]).any().any():
+        raise ValueError("Есть даты без ставок или бесконечные значения.")
+    return data.sort_index()
 
-    return df
 
-
-def parse_treasury(
-    year: int = 2026,
-    timeout: float = 90,
-    proxy_url: str = None,
-) -> pd.DataFrame:
-    """Загрузить ставки за выбранный год через корпоративный прокси Windows.
-
-    Для прошлых лет, перенесённых Treasury в архив, может потребоваться
-    отдельный архивный адрес. proxy_url позволяет задать прокси явно;
-    по умолчанию используется urllib.request.getproxies()["https"].
-    """
-    if isinstance(year, bool) or not isinstance(year, int) or not 1 <= year <= 9999:
+def parse_treasury(year: int = 2026, timeout: float = 90, proxy_url: str = None) -> pd.DataFrame:
+    """Вернуть все опубликованные даты выбранного года. Тайм-аут задан на запрос."""
+    if type(year) is not int or not 1 <= year <= 9999:
         raise ValueError("year должен быть целым числом от 1 до 9999.")
+    if timeout <= 0:
+        raise ValueError("timeout должен быть больше нуля.")
+    if proxy_url is None:
+        proxy_url = urllib.request.getproxies().get("https")
+    if not proxy_url:
+        raise RuntimeError("Корпоративный HTTPS-прокси не найден.")
 
-    params = urlencode({
-        "type": "daily_treasury_yield_curve",
-        "field_tdr_date_value": year,
-    })
-    html = download_treasury_html(
-        f"{BASE_URL}?{params}", proxy_url=proxy_url, timeout=timeout,
-    )
-    return _parse_html(html, year)
+    csv_params = urlencode({"type": SERIES, "page": "", "_format": "csv",
+                            "field_tdr_date_value": year})
+    xml_params = urlencode({"data": SERIES, "field_tdr_date_value": year})
+    sources = [
+        ("CSV", f"{BASE_URL}/daily-treasury-rates.csv/{year}/all?{csv_params}",
+         _parse_csv, "%m/%d/%Y"),
+        ("XML", f"{BASE_URL}/pages/xml?{xml_params}", _parse_xml, "%Y-%m-%d"),
+    ]
+    errors = []
+    for kind, url, parse, date_format in sources:
+        try:
+            text = _download(url, proxy_url=proxy_url, timeout=timeout).strip()
+            prefix = text[:1000].lower()
+            if "<html" in prefix or prefix.startswith("<!doctype html"):
+                raise ValueError("Вместо данных получена HTML-страница. Проверьте доступ через прокси.")
+            return _validate(parse(text), year, date_format)
+        except (ValueError, RuntimeError, TimeoutError, csv.Error, ET.ParseError) as exc:
+            errors.append(f"{kind} — {exc}")
+    raise RuntimeError(f"Treasury за {year} год. " + " | ".join(errors))
 
 
 if __name__ == "__main__":
